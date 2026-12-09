@@ -317,7 +317,8 @@
     touch-action:none;
     transition:background .4s ease, filter .5s ease;
   }
-  #panel3dCanvas canvas{ display:block; width:100%; height:100%; }
+  #panel3dCanvas canvas{ display:block; width:100%; height:100%; cursor:grab; }
+  #panel3dCanvas canvas:active{ cursor:grabbing; }
   .drag-hint{
     position:absolute;
     bottom:8px; right:12px;
@@ -1306,9 +1307,7 @@
     return parseInt(WIB_HOUR_FMT.format(new Date(epochSec * 1000)), 10) % 24;
   }
 
-  // ================= SCENE 3D =================
-
-  // ================= SCENE 3D =================
+  // ================= SCENE 3D (EXACT 2-SERVO ROBOT PAN-TILT + ESP32 + SOLAR PANEL) =================
   let setTargetAngles = function () {};
   let setPower3D = function () {};
   let setOffline3D = function () {};
@@ -1339,12 +1338,9 @@
       let lastErr = null;
       for (const url of urls) {
         try {
-          console.log(`[3D] Mencoba muat ${label} dari: ${url}`);
           const mod = await import(/* @vite-ignore */ url);
-          console.log(`[3D] ✓ ${label} berhasil dimuat dari: ${url}`);
           return mod;
         } catch (e) {
-          console.warn(`[3D] ✗ ${label} gagal dari ${url}:`, e.message || e);
           lastErr = e;
         }
       }
@@ -1364,7 +1360,6 @@
       const orbitMod = await tryImport(ORBIT_CDNS, 'OrbitControls');
       OrbitControls = orbitMod.OrbitControls;
     } catch (e) {
-      console.warn('[3D] OrbitControls gagal, memakai kontrol rotasi sederhana bawaan.');
       OrbitControls = null;
     }
 
@@ -1375,41 +1370,723 @@
         + msg + '</div>';
     }
 
-    // ---------- Setup scene ----------
+    // ---------- Exact Dimensions (1 unit = 1 cm = 10 mm) ----------
+    const BASE_SQUARE_SIZE  = 14.0; // 14 cm x 14 cm Square Open-Frame Base
+    const LOWER_MAST_LENGTH = 10.0; // 10 cm (100 mm)
+    const UPPER_MAST_LENGTH = 4.0;  // 4 cm (40 mm)
+    const BOARD_WIDTH       = 15.0; // 15 cm (150 mm)
+    const BOARD_DEPTH       = 12.0; // 12 cm (120 mm)
+    const BOARD_THICK       = 0.28; // 2.8 mm plate
+
     let scene, camera, renderer, controls;
-    let azimuthPivot, elevationPivot, sunMesh, sunMat, glowMat;
-    let targetAzDeg = 0, targetElDeg = 35, currentAzDeg = 0, currentElDeg = 35;
+    let baseGroup, panTurretGroup, tiltArmGroup, topBoardGroup, solarPanelGroup;
+    let servo1Group, servo2Group, servo2HornPivot, arduinoGroup;
+    let sunMesh, sunMat, glowMat;
+
+    let targetAzDeg = 90, targetElDeg = 90;
+    let currentAzDeg = 90, currentElDeg = 90;
     let offline = false, powerOn = true;
     let resizeRaf = null;
-    let manualOrbit = { theta: 0.7, phi: 1.1, dist: 8.5 };
+    let manualOrbit = { theta: 0.65, phi: 1.05, radius: 34 };
     let dragging = false, lastX = 0, lastY = 0;
+
+    // Materials Library (Exact 3D Printed PLA + Electronics + Solar Panel)
+    const materials = {
+      orangePLA: new THREE.MeshStandardMaterial({
+        color: 0xff5a00,
+        roughness: 0.42,
+        metalness: 0.08
+      }),
+      whitePLA: new THREE.MeshStandardMaterial({
+        color: 0xf4f6f9,
+        roughness: 0.48,
+        metalness: 0.05
+      }),
+      topBoardMat: new THREE.MeshStandardMaterial({
+        color: 0xe2e8f0,
+        roughness: 0.35,
+        metalness: 0.1
+      }),
+      solarCellBlue: new THREE.MeshPhysicalMaterial({
+        color: 0x0b2559,
+        emissive: 0x061538,
+        roughness: 0.18,
+        metalness: 0.35,
+        clearcoat: 0.85,
+        clearcoatRoughness: 0.12
+      }),
+      solarFrameAlu: new THREE.MeshStandardMaterial({
+        color: 0xdbeafe,
+        roughness: 0.25,
+        metalness: 0.88
+      }),
+      solarBusbar: new THREE.MeshStandardMaterial({
+        color: 0xe2e8f0,
+        roughness: 0.2,
+        metalness: 0.9
+      }),
+      servoBlue: new THREE.MeshPhysicalMaterial({
+        color: 0x0284c7,
+        roughness: 0.25,
+        metalness: 0.05,
+        transmission: 0.25,
+        transparent: true,
+        opacity: 0.92
+      }),
+      servoHornWhite: new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        roughness: 0.3
+      }),
+      metalScrew: new THREE.MeshStandardMaterial({
+        color: 0xcbd5e1,
+        roughness: 0.25,
+        metalness: 0.85
+      }),
+      espPcb: new THREE.MeshStandardMaterial({
+        color: 0x0f172a,
+        roughness: 0.45,
+        metalness: 0.2
+      }),
+      espShield: new THREE.MeshStandardMaterial({
+        color: 0xd1d5db,
+        roughness: 0.25,
+        metalness: 0.9
+      }),
+      blackPlastic: new THREE.MeshStandardMaterial({
+        color: 0x1e293b,
+        roughness: 0.6
+      }),
+      wireOrange: new THREE.MeshStandardMaterial({ color: 0xf97316, roughness: 0.5 }),
+      wireRed: new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.5 }),
+      proArc: new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0.2,
+        side: THREE.DoubleSide
+      })
+    };
+
+    /**
+     * Build detailed SG90 / MG90S Micro Servo Motor
+     */
+    function createSG90Servo() {
+      const group = new THREE.Group();
+
+      const bodyMesh = new THREE.Mesh(new THREE.BoxGeometry(1.18, 2.25, 2.25), materials.servoBlue);
+      bodyMesh.castShadow = true;
+      bodyMesh.receiveShadow = true;
+      group.add(bodyMesh);
+
+      const flangeMesh = new THREE.Mesh(new THREE.BoxGeometry(1.18, 0.2, 3.2), materials.servoBlue);
+      flangeMesh.position.y = 0.55;
+      flangeMesh.castShadow = true;
+      group.add(flangeMesh);
+
+      const sticker = new THREE.Mesh(
+        new THREE.PlaneGeometry(1.6, 0.95),
+        new THREE.MeshBasicMaterial({ color: 0xfacc15 })
+      );
+      sticker.position.set(0.6, 0.0, 0);
+      sticker.rotation.y = Math.PI / 2;
+      group.add(sticker);
+
+      const gearHousing = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.56, 0.56, 0.42, 24),
+        materials.servoBlue
+      );
+      gearHousing.position.set(0, 1.32, 0.52);
+      gearHousing.castShadow = true;
+      group.add(gearHousing);
+
+      const smallBoss = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.26, 0.26, 0.35, 16),
+        materials.servoBlue
+      );
+      smallBoss.position.set(0, 1.28, -0.15);
+      group.add(smallBoss);
+
+      const spline = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.24, 0.24, 0.32, 16),
+        materials.servoHornWhite
+      );
+      spline.position.set(0, 1.62, 0.52);
+      group.add(spline);
+
+      const horn = new THREE.Mesh(
+        new THREE.BoxGeometry(0.45, 0.16, 1.45),
+        materials.servoHornWhite
+      );
+      horn.position.set(0, 1.72, 0.52);
+      group.add(horn);
+
+      return group;
+    }
+
+    /**
+     * Build Orange 3D-Printed Open-Frame Skeleton Base (14 cm x 14 cm)
+     */
+    function createOrangeBase() {
+      const group = new THREE.Group();
+      const halfBase = BASE_SQUARE_SIZE / 2;
+      const deckY = 1.35;
+      const frameThick = 0.52;
+      const beamW = 1.15;
+
+      // 1. Sturdy Square Outer Perimeter Frame
+      const fbBeamGeo = new THREE.BoxGeometry(BASE_SQUARE_SIZE, frameThick, beamW);
+      const lrBeamGeo = new THREE.BoxGeometry(beamW, frameThick, BASE_SQUARE_SIZE - beamW * 2);
+
+      [-halfBase + beamW / 2, halfBase - beamW / 2].forEach(zPos => {
+        const beam = new THREE.Mesh(fbBeamGeo, materials.orangePLA);
+        beam.position.set(0, deckY, zPos);
+        beam.castShadow = true;
+        beam.receiveShadow = true;
+        group.add(beam);
+      });
+
+      [-halfBase + beamW / 2, halfBase - beamW / 2].forEach(xPos => {
+        const beam = new THREE.Mesh(lrBeamGeo, materials.orangePLA);
+        beam.position.set(xPos, deckY, 0);
+        beam.castShadow = true;
+        beam.receiveShadow = true;
+        group.add(beam);
+      });
+
+      // 2. Dense Multi-Grid Sub-Ribs
+      const innerSpan = BASE_SQUARE_SIZE - beamW;
+      const subRibOffsets = [-3.1, 0, 3.1];
+      subRibOffsets.forEach(offset => {
+        const ribX = new THREE.Mesh(
+          new THREE.BoxGeometry(innerSpan, frameThick * 0.94, 0.62),
+          materials.orangePLA
+        );
+        ribX.position.set(0, deckY, offset);
+        ribX.castShadow = true;
+        ribX.receiveShadow = true;
+        group.add(ribX);
+
+        const ribZ = new THREE.Mesh(
+          new THREE.BoxGeometry(0.62, frameThick * 0.94, innerSpan),
+          materials.orangePLA
+        );
+        ribZ.position.set(offset, deckY, 0);
+        ribZ.castShadow = true;
+        ribZ.receiveShadow = true;
+        group.add(ribZ);
+      });
+
+      // 3. Diagonal Truss Spokes
+      for (let i = 0; i < 2; i++) {
+        const diagSpoke = new THREE.Mesh(
+          new THREE.BoxGeometry(BASE_SQUARE_SIZE * 1.28, frameThick * 0.92, 0.65),
+          materials.orangePLA
+        );
+        diagSpoke.position.set(0, deckY, 0);
+        diagSpoke.rotation.y = Math.PI / 4 + (i * Math.PI) / 2;
+        diagSpoke.castShadow = true;
+        diagSpoke.receiveShadow = true;
+        group.add(diagSpoke);
+      }
+
+      // 4. Concentric Stiffening Ring
+      const midRing = new THREE.Mesh(
+        new THREE.TorusGeometry(4.25, 0.28, 12, 48),
+        materials.orangePLA
+      );
+      midRing.rotation.x = Math.PI / 2;
+      midRing.position.set(0, deckY, 0);
+      midRing.castShadow = true;
+      midRing.receiveShadow = true;
+      group.add(midRing);
+
+      // 5. 4 Elevated Corner Standoff Legs + M4 Mounting Holes
+      const cornerPos = halfBase - 0.62;
+      [-cornerPos, cornerPos].forEach(cx => {
+        [-cornerPos, cornerPos].forEach(cz => {
+          const footLeg = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.66, 0.76, deckY + frameThick / 2, 20),
+            materials.orangePLA
+          );
+          footLeg.position.set(cx, (deckY + frameThick / 2) / 2, cz);
+          footLeg.castShadow = true;
+          footLeg.receiveShadow = true;
+          group.add(footLeg);
+
+          const holeDark = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.22, 0.22, deckY + frameThick + 0.05, 16),
+            materials.blackPlastic
+          );
+          holeDark.position.set(cx, (deckY + frameThick / 2) / 2, cz);
+          group.add(holeDark);
+        });
+      });
+
+      // 6. Under-Deck ESP32 Mounting Bracket Rails
+      [-0.95, 0.95].forEach(xRail => {
+        const mountTab = new THREE.Mesh(
+          new THREE.BoxGeometry(0.28, 0.55, 3.6),
+          materials.orangePLA
+        );
+        mountTab.position.set(xRail, deckY - 0.35, 1.45);
+        mountTab.castShadow = true;
+        group.add(mountTab);
+      });
+
+      // 7. Center Hub Collar holding Servo 1 vertically
+      const centerHub = new THREE.Mesh(
+        new THREE.CylinderGeometry(1.9, 2.1, 1.15, 32),
+        materials.orangePLA
+      );
+      centerHub.position.y = deckY + 0.68;
+      centerHub.castShadow = true;
+      centerHub.receiveShadow = true;
+      group.add(centerHub);
+
+      // White 3D-printed Servo 1 Collar Clamp
+      const whiteCollar = new THREE.Mesh(
+        new THREE.BoxGeometry(2.0, 1.05, 2.65),
+        materials.whitePLA
+      );
+      whiteCollar.position.set(0, deckY + 1.55, -0.52);
+      whiteCollar.castShadow = true;
+      group.add(whiteCollar);
+
+      return group;
+    }
+
+    /**
+     * Build ESP32 DevKit V1 Board mounted underneath the hollow skeleton base
+     */
+    function createArduinoBoard() {
+      const group = new THREE.Group();
+
+      const espBoard = new THREE.Mesh(
+        new THREE.BoxGeometry(1.95, 0.14, 3.65),
+        materials.espPcb
+      );
+      espBoard.castShadow = true;
+      espBoard.receiveShadow = true;
+      group.add(espBoard);
+
+      const rfModule = new THREE.Mesh(
+        new THREE.BoxGeometry(1.25, 0.22, 1.45),
+        materials.espShield
+      );
+      rfModule.position.set(0, 0.16, -0.85);
+      rfModule.castShadow = true;
+      group.add(rfModule);
+
+      const antennaZone = new THREE.Mesh(
+        new THREE.BoxGeometry(1.25, 0.15, 0.42),
+        materials.blackPlastic
+      );
+      antennaZone.position.set(0, 0.04, -1.62);
+      group.add(antennaZone);
+
+      const usbPort = new THREE.Mesh(
+        new THREE.BoxGeometry(0.56, 0.24, 0.55),
+        materials.metalScrew
+      );
+      usbPort.position.set(0, 0.16, 1.65);
+      group.add(usbPort);
+
+      [-0.45, 0.45].forEach(bx => {
+        const btn = new THREE.Mesh(
+          new THREE.BoxGeometry(0.24, 0.16, 0.24),
+          materials.metalScrew
+        );
+        btn.position.set(bx, 0.14, 1.25);
+        group.add(btn);
+      });
+
+      const headerGeo = new THREE.BoxGeometry(0.2, 0.48, 3.15);
+      [-0.82, 0.82].forEach(xPos => {
+        const header = new THREE.Mesh(headerGeo, materials.blackPlastic);
+        header.position.set(xPos, -0.22, 0.05);
+        group.add(header);
+      });
+
+      const wireCurve = new THREE.CatmullRomCurve3([
+        new THREE.Vector3(-0.82, 0.1, -0.2),
+        new THREE.Vector3(-1.25, 0.85, -0.6),
+        new THREE.Vector3(-0.45, 1.85, -0.9),
+        new THREE.Vector3(0, 2.35, -0.75)
+      ]);
+      group.add(new THREE.Mesh(new THREE.TubeGeometry(wireCurve, 20, 0.055, 8, false), materials.wireOrange));
+
+      const wireCurve2 = wireCurve.clone();
+      wireCurve2.points.forEach(p => p.x += 0.12);
+      group.add(new THREE.Mesh(new THREE.TubeGeometry(wireCurve2, 20, 0.055, 8, false), materials.wireRed));
+
+      return group;
+    }
+
+    /**
+     * Build 3D-Printed White Truss Column Segment
+     */
+    function createIdenticalTrussFrame(length, bays) {
+      const frame = new THREE.Group();
+      const width = 2.55;
+      const depth = 2.05;
+      const wallThick = 0.24;
+
+      const pillarGeo = new THREE.BoxGeometry(wallThick, length, wallThick);
+      const offsets = [
+        [-width / 2 + wallThick / 2, -depth / 2 + wallThick / 2],
+        [width / 2 - wallThick / 2, -depth / 2 + wallThick / 2],
+        [-width / 2 + wallThick / 2, depth / 2 - wallThick / 2],
+        [width / 2 - wallThick / 2, depth / 2 - wallThick / 2]
+      ];
+      offsets.forEach(([ox, oz]) => {
+        const pillar = new THREE.Mesh(pillarGeo, materials.whitePLA);
+        pillar.position.set(ox, length / 2, oz);
+        pillar.castShadow = true;
+        pillar.receiveShadow = true;
+        frame.add(pillar);
+      });
+
+      const levelCount = bays + 1;
+      for (let i = 0; i < levelCount; i++) {
+        const yPos = (i / bays) * (length - 0.24) + 0.12;
+        [-depth / 2 + wallThick / 2, depth / 2 - wallThick / 2].forEach(zPos => {
+          const barX = new THREE.Mesh(new THREE.BoxGeometry(width, 0.24, wallThick), materials.whitePLA);
+          barX.position.set(0, yPos, zPos);
+          barX.castShadow = true;
+          frame.add(barX);
+        });
+        [-width / 2 + wallThick / 2, width / 2 - wallThick / 2].forEach(xPos => {
+          const barZ = new THREE.Mesh(new THREE.BoxGeometry(wallThick, 0.24, depth), materials.whitePLA);
+          barZ.position.set(xPos, yPos, 0);
+          barZ.castShadow = true;
+          frame.add(barZ);
+        });
+      }
+
+      const bayHeight = length / bays;
+      const diagLen = Math.sqrt(Math.pow(width - 0.35, 2) + Math.pow(bayHeight - 0.2, 2));
+      const diagAngle = Math.atan2(bayHeight - 0.2, width - 0.35);
+
+      [-depth / 2 + wallThick / 2, depth / 2 - wallThick / 2].forEach(zPos => {
+        for (let b = 0; b < bays; b++) {
+          const yMid = (b + 0.5) * bayHeight;
+          const d1 = new THREE.Mesh(new THREE.BoxGeometry(diagLen, 0.18, wallThick * 0.9), materials.whitePLA);
+          d1.position.set(0, yMid, zPos);
+          d1.rotation.z = diagAngle;
+          d1.castShadow = true;
+          frame.add(d1);
+
+          const d2 = new THREE.Mesh(new THREE.BoxGeometry(diagLen, 0.18, wallThick * 0.9), materials.whitePLA);
+          d2.position.set(0, yMid, zPos);
+          d2.rotation.z = -diagAngle;
+          d2.castShadow = true;
+          frame.add(d2);
+        }
+      });
+
+      return frame;
+    }
+
+    /**
+     * Build Lower Vertical Mast (10 cm = 100 mm) with Coaxial Servo 2 Clevis Joint
+     */
+    function createLowerVerticalColumn() {
+      const colGroup = new THREE.Group();
+
+      const bottomPlate = new THREE.Mesh(
+        new THREE.CylinderGeometry(1.55, 1.55, 0.36, 28),
+        materials.whitePLA
+      );
+      bottomPlate.position.y = 0.18;
+      bottomPlate.castShadow = true;
+      colGroup.add(bottomPlate);
+
+      const lowerTruss = createIdenticalTrussFrame(LOWER_MAST_LENGTH, 3);
+      colGroup.add(lowerTruss);
+
+      // Coaxial Servo 2 Clevis Joint at top of Lower Mast
+      const clevisBase = new THREE.Mesh(
+        new THREE.BoxGeometry(2.75, 0.32, 2.35),
+        materials.whitePLA
+      );
+      clevisBase.position.set(0, LOWER_MAST_LENGTH - 1.55, -0.2);
+      clevisBase.castShadow = true;
+      colGroup.add(clevisBase);
+
+      const frontEar = new THREE.Mesh(
+        new THREE.BoxGeometry(2.1, 1.55, 0.26),
+        materials.whitePLA
+      );
+      frontEar.position.set(0, LOWER_MAST_LENGTH - 0.72, 1.18);
+      frontEar.castShadow = true;
+      colGroup.add(frontEar);
+
+      const frontEarCap = new THREE.Mesh(
+        new THREE.CylinderGeometry(1.05, 1.05, 0.26, 24),
+        materials.whitePLA
+      );
+      frontEarCap.rotation.x = Math.PI / 2;
+      frontEarCap.position.set(0, LOWER_MAST_LENGTH, 1.18);
+      colGroup.add(frontEarCap);
+
+      const rearServoBracket = new THREE.Mesh(
+        new THREE.BoxGeometry(2.35, 2.45, 0.35),
+        materials.whitePLA
+      );
+      rearServoBracket.position.set(0, LOWER_MAST_LENGTH - 0.55, -1.32);
+      rearServoBracket.castShadow = true;
+      colGroup.add(rearServoBracket);
+
+      const arcGeo = new THREE.RingGeometry(2.2, 4.2, 36, 1, 0, Math.PI);
+      const arcMesh = new THREE.Mesh(arcGeo, materials.proArc);
+      arcMesh.position.set(0, LOWER_MAST_LENGTH, 0);
+      colGroup.add(arcMesh);
+
+      servo2Group = createSG90Servo();
+      servo2Group.rotation.x = Math.PI / 2;
+      servo2Group.position.set(0, LOWER_MAST_LENGTH + 0.52, -2.18);
+      colGroup.add(servo2Group);
+
+      const frontBolt = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.22, 0.22, 0.45, 16),
+        materials.metalScrew
+      );
+      frontBolt.rotation.x = Math.PI / 2;
+      frontBolt.position.set(0, LOWER_MAST_LENGTH, 1.15);
+      colGroup.add(frontBolt);
+
+      const wireCurve = new THREE.CatmullRomCurve3([
+        new THREE.Vector3(-0.35, LOWER_MAST_LENGTH - 0.4, -2.6),
+        new THREE.Vector3(-0.55, LOWER_MAST_LENGTH - 1.7, -1.2),
+        new THREE.Vector3(-0.45, LOWER_MAST_LENGTH * 0.5, -0.3),
+        new THREE.Vector3(-0.35, 0.3, -0.5)
+      ]);
+      colGroup.add(new THREE.Mesh(new THREE.TubeGeometry(wireCurve, 20, 0.065, 8, false), materials.wireOrange));
+
+      return colGroup;
+    }
+
+    /**
+     * Build Upper Swinging Mast (4 cm) + Top Mounting Board (15 x 12 cm) + Solar Panel (15 x 12 cm)
+     */
+    function createUpperSwingingArm() {
+      const armGroup = new THREE.Group();
+
+      [0.92, -0.78].forEach(zPos => {
+        const cheek = new THREE.Mesh(
+          new THREE.BoxGeometry(2.1, 1.15, 0.24),
+          materials.whitePLA
+        );
+        cheek.position.set(0, 0.45, zPos);
+        cheek.castShadow = true;
+        armGroup.add(cheek);
+
+        const cheekCap = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.88, 0.88, 0.24, 24),
+          materials.whitePLA
+        );
+        cheekCap.rotation.x = Math.PI / 2;
+        cheekCap.position.set(0, 0, zPos);
+        armGroup.add(cheekCap);
+      });
+
+      servo2HornPivot = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.62, 0.62, 0.18, 24),
+        materials.servoHornWhite
+      );
+      servo2HornPivot.rotation.x = Math.PI / 2;
+      servo2HornPivot.position.set(0, 0, -0.62);
+      armGroup.add(servo2HornPivot);
+
+      const hornCenterScrew = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.18, 0.18, 0.24, 16),
+        materials.metalScrew
+      );
+      hornCenterScrew.rotation.x = Math.PI / 2;
+      hornCenterScrew.position.set(0, 0, -0.58);
+      armGroup.add(hornCenterScrew);
+
+      const upperTruss = createIdenticalTrussFrame(UPPER_MAST_LENGTH, 1);
+      armGroup.add(upperTruss);
+
+      const tipCap = new THREE.Mesh(
+        new THREE.BoxGeometry(3.2, 0.32, 3.0),
+        materials.whitePLA
+      );
+      tipCap.position.set(0, UPPER_MAST_LENGTH - 0.12, 0);
+      tipCap.castShadow = true;
+      armGroup.add(tipCap);
+
+      // TOP PLATFORM BOARD: 15 cm x 12 cm
+      topBoardGroup = new THREE.Group();
+      topBoardGroup.position.set(0, UPPER_MAST_LENGTH + 0.04, 0);
+      armGroup.add(topBoardGroup);
+
+      const boardMesh = new THREE.Mesh(
+        new THREE.BoxGeometry(BOARD_WIDTH, BOARD_THICK, BOARD_DEPTH),
+        materials.topBoardMat
+      );
+      boardMesh.position.y = BOARD_THICK / 2;
+      boardMesh.castShadow = true;
+      boardMesh.receiveShadow = true;
+      topBoardGroup.add(boardMesh);
+
+      const gridLineMat = new THREE.MeshBasicMaterial({ color: 0x94a3b8 });
+      for (let gx = -BOARD_WIDTH / 2 + 1; gx < BOARD_WIDTH / 2; gx += 1.0) {
+        const lineX = new THREE.Mesh(
+          new THREE.BoxGeometry(0.03, 0.015, BOARD_DEPTH - 0.3),
+          gridLineMat
+        );
+        lineX.position.set(gx, BOARD_THICK + 0.008, 0);
+        topBoardGroup.add(lineX);
+      }
+      for (let gz = -BOARD_DEPTH / 2 + 1; gz < BOARD_DEPTH / 2; gz += 1.0) {
+        const lineZ = new THREE.Mesh(
+          new THREE.BoxGeometry(BOARD_WIDTH - 0.3, 0.015, 0.03),
+          gridLineMat
+        );
+        lineZ.position.set(0, BOARD_THICK + 0.008, gz);
+        topBoardGroup.add(lineZ);
+      }
+
+      const rimThick = 0.22;
+      const rimHeight = 0.34;
+      const fbRimGeo = new THREE.BoxGeometry(BOARD_WIDTH, rimHeight, rimThick);
+      const lrRimGeo = new THREE.BoxGeometry(rimThick, rimHeight, BOARD_DEPTH);
+
+      [-BOARD_DEPTH / 2 + rimThick / 2, BOARD_DEPTH / 2 - rimThick / 2].forEach(zPos => {
+        const rim = new THREE.Mesh(fbRimGeo, materials.orangePLA);
+        rim.position.set(0, rimHeight / 2, zPos);
+        rim.castShadow = true;
+        topBoardGroup.add(rim);
+      });
+      [-BOARD_WIDTH / 2 + rimThick / 2, BOARD_WIDTH / 2 - rimThick / 2].forEach(xPos => {
+        const rim = new THREE.Mesh(lrRimGeo, materials.orangePLA);
+        rim.position.set(xPos, rimHeight / 2, 0);
+        rim.castShadow = true;
+        topBoardGroup.add(rim);
+      });
+
+      [-1.0, 1.0].forEach(sx => {
+        [-1.0, 1.0].forEach(sz => {
+          const screw = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.18, 0.18, 0.14, 16),
+            materials.metalScrew
+          );
+          screw.position.set(sx, BOARD_THICK + 0.06, sz);
+          topBoardGroup.add(screw);
+        });
+      });
+
+      // SOLAR PANEL (15 cm x 12 cm) MOUNTED ON TOP OF THE PLATFORM BOARD
+      solarPanelGroup = new THREE.Group();
+      solarPanelGroup.position.set(0, BOARD_THICK + 0.08, 0);
+      topBoardGroup.add(solarPanelGroup);
+
+      const panelThick = 0.36;
+      const aluFrameW = 0.35;
+
+      const fbAluGeo = new THREE.BoxGeometry(BOARD_WIDTH, panelThick, aluFrameW);
+      const lrAluGeo = new THREE.BoxGeometry(aluFrameW, panelThick, BOARD_DEPTH - aluFrameW * 2);
+
+      [-BOARD_DEPTH / 2 + aluFrameW / 2, BOARD_DEPTH / 2 - aluFrameW / 2].forEach(zPos => {
+        const frameBar = new THREE.Mesh(fbAluGeo, materials.solarFrameAlu);
+        frameBar.position.set(0, panelThick / 2, zPos);
+        frameBar.castShadow = true;
+        solarPanelGroup.add(frameBar);
+      });
+      [-BOARD_WIDTH / 2 + aluFrameW / 2, BOARD_WIDTH / 2 - aluFrameW / 2].forEach(xPos => {
+        const frameBar = new THREE.Mesh(lrAluGeo, materials.solarFrameAlu);
+        frameBar.position.set(xPos, panelThick / 2, 0);
+        frameBar.castShadow = true;
+        solarPanelGroup.add(frameBar);
+      });
+
+      const pvSurface = new THREE.Mesh(
+        new THREE.BoxGeometry(BOARD_WIDTH - aluFrameW * 2, panelThick * 0.72, BOARD_DEPTH - aluFrameW * 2),
+        materials.solarCellBlue
+      );
+      pvSurface.position.set(0, panelThick * 0.45, 0);
+      pvSurface.castShadow = true;
+      pvSurface.receiveShadow = true;
+      solarPanelGroup.add(pvSurface);
+
+      const innerW = BOARD_WIDTH - aluFrameW * 2;
+      const innerD = BOARD_DEPTH - aluFrameW * 2;
+      const cellCols = 6;
+      const cellRows = 4;
+
+      for (let c = 1; c < cellCols; c++) {
+        const xLine = -innerW / 2 + (c / cellCols) * innerW;
+        const sepX = new THREE.Mesh(
+          new THREE.BoxGeometry(0.05, 0.02, innerD),
+          materials.solarBusbar
+        );
+        sepX.position.set(xLine, panelThick * 0.82, 0);
+        solarPanelGroup.add(sepX);
+      }
+      for (let r = 1; r < cellRows; r++) {
+        const zLine = -innerD / 2 + (r / cellRows) * innerD;
+        const sepZ = new THREE.Mesh(
+          new THREE.BoxGeometry(innerW, 0.02, 0.05),
+          materials.solarBusbar
+        );
+        sepZ.position.set(0, panelThick * 0.82, zLine);
+        solarPanelGroup.add(sepZ);
+      }
+      for (let c = 0; c < cellCols; c++) {
+        const colCenter = -innerW / 2 + ((c + 0.5) / cellCols) * innerW;
+        [-0.42, 0.42].forEach(bOff => {
+          const busbar = new THREE.Mesh(
+            new THREE.BoxGeometry(0.025, 0.02, innerD),
+            materials.solarBusbar
+          );
+          busbar.position.set(colCenter + bOff, panelThick * 0.82, 0);
+          solarPanelGroup.add(busbar);
+        });
+      }
+
+      [-BOARD_WIDTH / 2 + 0.65, BOARD_WIDTH / 2 - 0.65].forEach(cx => {
+        [-BOARD_DEPTH / 2 + 0.65, BOARD_DEPTH / 2 - 0.65].forEach(cz => {
+          const clamp = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.22, 0.22, panelThick + 0.14, 16),
+            materials.metalScrew
+          );
+          clamp.position.set(cx, panelThick / 2 + 0.04, cz);
+          solarPanelGroup.add(clamp);
+        });
+      });
+
+      return armGroup;
+    }
 
     function init3D() {
       scene = new THREE.Scene();
       const w = Math.max(container.clientWidth, 100);
       const h = Math.max(container.clientHeight, 100);
 
-      camera = new THREE.PerspectiveCamera(42, w / h, 0.1, 100);
+      camera = new THREE.PerspectiveCamera(42, w / h, 0.1, 200);
 
-      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
       renderer.setSize(w, h);
       renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
       container.appendChild(renderer.domElement);
 
-      // Kontrol: pakai OrbitControls kalau berhasil dimuat, kalau tidak pakai drag manual
+      // OrbitControls or manual drag fallback
       if (OrbitControls) {
         controls = new OrbitControls(camera, renderer.domElement);
-        controls.target.set(0, 1.1, 0);
+        controls.target.set(0, 10.5, 0);
         controls.enableDamping = true;
         controls.dampingFactor = 0.08;
-        controls.minDistance = 4;
-        controls.maxDistance = 11;
+        controls.minDistance = 16;
+        controls.maxDistance = 58;
         controls.maxPolarAngle = Math.PI * 0.49;
-        controls.autoRotate = true;
-        controls.autoRotateSpeed = 0.55;
+        controls.autoRotate = false;
         controls.enablePan = false;
+        camera.position.set(22, 23, 25);
+        controls.update();
       } else {
-        // Fallback: drag manual sederhana
         const dom = renderer.domElement;
         dom.style.touchAction = 'none';
         dom.addEventListener('pointerdown', (e) => { dragging = true; lastX = e.clientX; lastY = e.clientY; });
@@ -1419,67 +2096,72 @@
           if (!dragging) return;
           manualOrbit.theta -= (e.clientX - lastX) * 0.01;
           manualOrbit.phi   -= (e.clientY - lastY) * 0.01;
-          manualOrbit.phi = Math.max(0.35, Math.min(Math.PI * 0.49, manualOrbit.phi));
+          manualOrbit.phi = Math.max(0.25, Math.min(Math.PI * 0.49, manualOrbit.phi));
           lastX = e.clientX; lastY = e.clientY;
         });
       }
 
-      scene.add(new THREE.AmbientLight(0xc9ab7c, 0.55));
-      const dirLight = new THREE.DirectionalLight(0xffe9c2, 0.9);
-      dirLight.position.set(4, 6, 2);
+      // Studio & Solar Lighting
+      const ambientLight = new THREE.AmbientLight(0xffffff, 0.72);
+      scene.add(ambientLight);
+
+      const dirLight = new THREE.DirectionalLight(0xffe9c2, 1.0);
+      dirLight.position.set(16, 28, 18);
+      dirLight.castShadow = true;
+      dirLight.shadow.mapSize.width = 1024;
+      dirLight.shadow.mapSize.height = 1024;
       scene.add(dirLight);
-      const fillLight = new THREE.PointLight(0x5aa392, 0.5, 20);
-      fillLight.position.set(-4, 3, -3);
-      scene.add(fillLight);
 
-      const ground = new THREE.Mesh(
-        new THREE.CircleGeometry(6, 48),
-        new THREE.MeshStandardMaterial({ color: 0x1a140b, roughness: 0.95, metalness: 0.05 })
+      const rimLight = new THREE.DirectionalLight(0x38bdf8, 0.45);
+      rimLight.position.set(-16, 14, -14);
+      scene.add(rimLight);
+
+      // Ground Grid & Shadow Receiver
+      const gridHelper = new THREE.GridHelper(36, 24, 0x3d3120, 0x241c12);
+      gridHelper.position.y = 0.01;
+      scene.add(gridHelper);
+
+      const groundPlane = new THREE.Mesh(
+        new THREE.PlaneGeometry(48, 48),
+        new THREE.ShadowMaterial({ opacity: 0.3 })
       );
-      ground.rotation.x = -Math.PI / 2;
-      scene.add(ground);
-      const grid = new THREE.GridHelper(12, 24, 0x3d3120, 0x241c12);
-      grid.position.y = 0.005;
-      scene.add(grid);
+      groundPlane.rotation.x = -Math.PI / 2;
+      groundPlane.receiveShadow = true;
+      scene.add(groundPlane);
 
-      const pole = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.08, 0.11, 1.1, 16),
-        new THREE.MeshStandardMaterial({ color: 0x3d3120, metalness: 0.6, roughness: 0.4 })
-      );
-      pole.position.y = 0.55;
-      scene.add(pole);
+      // --- ASSEMBLE EXACT 2-SERVO ROBOT HIERARCHY ---
+      // 1. Orange Open-Frame Square Base (14 x 14 cm)
+      baseGroup = createOrangeBase();
+      scene.add(baseGroup);
 
-      azimuthPivot = new THREE.Group();
-      azimuthPivot.position.y = 1.1;
-      scene.add(azimuthPivot);
+      // 2. ESP32 DevKit mounted underneath the hollow skeleton base
+      arduinoGroup = createArduinoBoard();
+      arduinoGroup.position.set(0, 0.72, 1.45);
+      baseGroup.add(arduinoGroup);
 
-      elevationPivot = new THREE.Group();
-      azimuthPivot.add(elevationPivot);
+      // 3. Servo 1 (Base Pan Servo - rotates entire vertical column)
+      servo1Group = createSG90Servo();
+      servo1Group.position.set(0, 2.6, -0.52);
+      baseGroup.add(servo1Group);
 
-      const panelGroup = new THREE.Group();
-      const panelMesh = new THREE.Mesh(
-        new THREE.BoxGeometry(2.0, 0.06, 1.3),
-        new THREE.MeshStandardMaterial({ color: 0x171009, metalness: 0.45, roughness: 0.4 })
-      );
-      panelGroup.add(panelMesh);
+      // 4. Pan Turret Group (Lower Vertical Mast 10 cm)
+      panTurretGroup = new THREE.Group();
+      panTurretGroup.position.set(0, 4.3, 0);
+      scene.add(panTurretGroup);
 
-      const lineMat = new THREE.LineBasicMaterial({ color: 0x5c4f38 });
-      for (let i = -3; i <= 3; i++) {
-        const pts = [new THREE.Vector3(i * 0.28, 0.032, -0.62), new THREE.Vector3(i * 0.28, 0.032, 0.62)];
-        panelGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), lineMat));
-      }
-      for (let j = -2; j <= 2; j++) {
-        const pts = [new THREE.Vector3(-0.98, 0.032, j * 0.26), new THREE.Vector3(0.98, 0.032, j * 0.26)];
-        panelGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), lineMat));
-      }
+      const lowerColumn = createLowerVerticalColumn();
+      panTurretGroup.add(lowerColumn);
 
-      panelGroup.position.set(0, 0.05, 0);
-      elevationPivot.add(panelGroup);
+      // 5. Upper Swinging Mast (4 cm) + Board (15 x 12 cm) + Solar Panel (15 x 12 cm)
+      tiltArmGroup = createUpperSwingingArm();
+      tiltArmGroup.position.set(0, LOWER_MAST_LENGTH, 0);
+      panTurretGroup.add(tiltArmGroup);
 
+      // 6. Sun Indicator Sphere synced with Azimuth & Elevation
       sunMat = new THREE.MeshBasicMaterial({ color: 0xf5b04a, transparent: true, opacity: 1 });
-      sunMesh = new THREE.Mesh(new THREE.SphereGeometry(0.2, 24, 24), sunMat);
+      sunMesh = new THREE.Mesh(new THREE.SphereGeometry(0.95, 24, 24), sunMat);
       glowMat = new THREE.MeshBasicMaterial({ color: 0xe2892b, transparent: true, opacity: 0.25 });
-      const glow = new THREE.Mesh(new THREE.SphereGeometry(0.4, 24, 24), glowMat);
+      const glow = new THREE.Mesh(new THREE.SphereGeometry(1.85, 24, 24), glowMat);
       sunMesh.add(glow);
       scene.add(sunMesh);
 
@@ -1505,8 +2187,8 @@
     }
 
     setTargetAngles = function (azimuthServo, elevasiServo) {
-      targetAzDeg = ((azimuthServo - 90) / 80) * 80;
-      targetElDeg = ((elevasiServo - 10) / 160) * 90;
+      targetAzDeg = azimuthServo;
+      targetElDeg = elevasiServo;
     };
 
     function applyLook() {
@@ -1515,7 +2197,6 @@
       glowMat.opacity = bright ? 0.25 : 0.03;
       sunMat.color.set(bright ? 0xf5b04a : 0x584c38);
       sunMat.opacity = 1;
-      if (controls) controls.autoRotateSpeed = offline ? 0.25 : 0.55;
     }
 
     setPower3D = function (isOn) {
@@ -1534,14 +2215,13 @@
         controls.update();
         return;
       }
-      // Fallback orbit manual
-      const { theta, phi, dist } = manualOrbit;
+      const { theta, phi, radius } = manualOrbit;
       camera.position.set(
-        dist * Math.sin(phi) * Math.cos(theta),
-        1.1 + dist * Math.cos(phi),
-        dist * Math.sin(phi) * Math.sin(theta)
+        radius * Math.sin(phi) * Math.sin(theta),
+        10.5 + radius * Math.cos(phi),
+        radius * Math.sin(phi) * Math.cos(theta)
       );
-      camera.lookAt(0, 1.1, 0);
+      camera.lookAt(0, 10.5, 0);
     }
 
     function animate3D() {
@@ -1550,25 +2230,33 @@
 
       let azT = targetAzDeg, elT = targetElDeg;
       if (offline) {
-        azT += Math.sin(t * 0.45) * 22;
-        elT += Math.sin(t * 0.8) * 10;
+        azT = 90 + Math.sin(t * 0.45) * 28;
+        elT = 90 + Math.sin(t * 0.8) * 22;
         sunMat.opacity = 0.3 + 0.25 * Math.sin(t * 2.2);
       } else {
         sunMat.opacity = 1;
       }
-      currentAzDeg += (azT - currentAzDeg) * 0.06;
-      currentElDeg += (elT - currentElDeg) * 0.06;
+      currentAzDeg += (azT - currentAzDeg) * 0.08;
+      currentElDeg += (elT - currentElDeg) * 0.08;
 
-      azimuthPivot.rotation.y = THREE.MathUtils.degToRad(currentAzDeg);
-      elevationPivot.rotation.x = -THREE.MathUtils.degToRad(currentElDeg);
+      // Servo 1 (Pan / Yaw around Y-axis: 90° = facing front)
+      const panRad = THREE.MathUtils.degToRad(currentAzDeg - 90);
+      panTurretGroup.rotation.y = panRad;
 
-      const azRad = THREE.MathUtils.degToRad(currentAzDeg);
-      const elRad = THREE.MathUtils.degToRad(Math.max(currentElDeg, 4));
-      const R = 4.6;
+      // Servo 2 (Left-Up-Right swing around Z-axis: 90° = 0 rad straight up)
+      // 0° -> +90° (Left), 90° -> 0° (Straight Up), 180° -> -90° (Right)
+      const tiltRad = THREE.MathUtils.degToRad(90 - currentElDeg);
+      tiltArmGroup.rotation.z = tiltRad;
+
+      // Position Sun indicator along the normal vector of the Solar Panel
+      const panelNormal = new THREE.Vector3(0, 1, 0);
+      panelNormal.applyAxisAngle(new THREE.Vector3(0, 0, 1), tiltRad);
+      panelNormal.applyAxisAngle(new THREE.Vector3(0, 1, 0), panRad);
+      const R = 16.5;
       sunMesh.position.set(
-        Math.sin(azRad) * Math.cos(elRad) * R,
-        1.1 + Math.sin(elRad) * R * 0.85,
-        -Math.cos(azRad) * Math.cos(elRad) * R
+        panelNormal.x * R,
+        14.3 + Math.max(panelNormal.y, 0.15) * R * 0.85,
+        panelNormal.z * R
       );
 
       updateCamera();
@@ -1581,7 +2269,6 @@
       setOffline3D(deviceOffline);
       setPower3D(pendingPowerOn);
       scene3DReady = true;
-      console.log('[3D] Scene siap. deviceOffline =', deviceOffline);
     } catch (err) {
       console.error('[3D] Gagal init scene:', err);
       show3DFallback('Visualisasi 3D gagal diinisialisasi: ' + (err.message || err));
@@ -2022,14 +2709,11 @@
     const diff = Math.floor(Date.now() / 1000) - lastSeenEpoch;
     const isOffline = diff > 120;
 
-    // PENTING: selalu update state global, terlepas dari scene 3D siap atau belum.
-    // Kalau scene 3D belum siap, nilai ini akan dibaca saat init3D selesai.
     deviceOffline = isOffline;
 
     document.body.classList.toggle('device-offline', isOffline);
     if (isOffline) el('lastSeenText').textContent = formatAgo(diff);
 
-    // Kirim ke scene 3D hanya kalau sudah siap
     if (scene3DReady && typeof setOffline3D === 'function') {
       setOffline3D(isOffline);
     }
@@ -2042,11 +2726,11 @@
   // ================= EKSPOR CSV =================
   el('exportCsvBtn').addEventListener('click', () => {
     if (csvLoading) {
-      alert('Data masih dimuat, tunggu sebentar…');
+      el('saveStatus').textContent = 'Data masih dimuat, tunggu sebentar…';
       return;
     }
     if (!lastLoadedVoltagePoints || !lastLoadedVoltagePoints.length) {
-      alert('Belum ada data riwayat untuk diekspor.');
+      el('saveStatus').textContent = 'Belum ada data riwayat untuk diekspor.';
       return;
     }
     let csv = 'timestamp_epoch,tanggal_waktu_wib,tegangan_volt\n';
@@ -2078,7 +2762,6 @@
     cfgWakeHour: '/solar_tracker/config/auto_wake_hour',
   };
 
-  // B3: pakai .on() bukan .once() agar selalu sinkron
   let scheduleOn = false;
   const scheduleSwitch = el('scheduleSwitch');
   function setScheduleUI(isOn) {
