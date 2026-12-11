@@ -2290,18 +2290,18 @@
   db.ref('/solar_tracker/servo/elevasi').on('value', (s) => {
     const v = s.val() ?? 90;
     el('elVal').textContent = v + " °";
-    if (!manualMode) el('elSlider').value = v;
-    el('elSliderLabel').textContent = v + "°";
+
+    // Slider manual hanya menampilkan rentang elevasi yang diizinkan (40–130)
+    const clamped = Math.max(ELEVASI_LIMITS.min, Math.min(ELEVASI_LIMITS.max, v));
+    if (!manualMode) el('elSlider').value = clamped;
+    el('elSliderLabel').textContent = clamped + "°";
+
     lastEl = v;
     setTargetAngles(lastAz, lastEl);
     touchUpdated();
   });
 
-  db.ref('/solar_tracker/voltage').on('value', (s) => {
-    const v = s.val();
-    el('voltVal').innerHTML = (v != null ? v.toFixed(2) : '—') + ' <small>V</small>';
-    touchUpdated();
-  });
+  // Voltage sekarang dihitung dari LDR (lihat computeDerivedSolar di bawah)
 
   const ldrMap = { top_left: ['valTL', 'bulbTL'], top_right: ['valTR', 'bulbTR'], bottom_left: ['valBL', 'bulbBL'], bottom_right: ['valBR', 'bulbBR'] };
   Object.keys(ldrMap).forEach((key) => {
@@ -2348,9 +2348,12 @@
     azDebounce = setTimeout(() => db.ref('/solar_tracker/manual/azimuth').set(parseInt(azSlider.value)), 180);
   });
   elSlider.addEventListener('input', () => {
-    el('elSliderLabel').textContent = elSlider.value + '°';
+    let v = parseInt(elSlider.value, 10);
+    if (isNaN(v)) v = ELEVASI_LIMITS.min;
+    v = Math.max(ELEVASI_LIMITS.min, Math.min(ELEVASI_LIMITS.max, v));
+    el('elSliderLabel').textContent = v + '°';
     clearTimeout(elDebounce);
-    elDebounce = setTimeout(() => db.ref('/solar_tracker/manual/elevasi').set(parseInt(elSlider.value)), 180);
+    elDebounce = setTimeout(() => db.ref('/solar_tracker/manual/elevasi').set(v), 180);
   });
 
   // ---------- Power toggle (B4: transient message) ----------
@@ -2616,83 +2619,166 @@
     });
   }
 
-  // ================= ARUS, DAYA & ENERGI =================
+  // ================= ARUS, DAYA & ENERGI (DIHITUNG DARI LDR) =================
+  // Panel 3W / 6V nominal. Tidak ada sensor INA219, jadi V/I/P/E diestimasi dari 4 LDR.
+  const SOLAR = {
+    vocMax: 7.2,      // Voc panel 3W (6V nominal) ~7.2V
+    imax:   0.5,      // Imax ~0.5A
+    adcMax: 4095
+  };
+
+  const ldrState = { top_left: null, top_right: null, bottom_left: null, bottom_right: null };
+
+  // Nilai asli ESP32 (kalau nanti ada sensor) — fallback otomatis
+  let realVoltage = null, realCurrent = null, realPower = null;
+  let realEnergyToday = null, realEnergyTotal = null;
+
+  db.ref('/solar_tracker/voltage').on('value', (s) => {
+    realVoltage = (typeof s.val() === 'number') ? s.val() : null;
+    computeDerivedSolar();
+  });
   db.ref('/solar_tracker/current').on('value', (s) => {
-    const v = s.val();
-    el('currentVal').innerHTML = (v != null ? v.toFixed(2) : '—') + ' <small>A</small>';
+    realCurrent = (typeof s.val() === 'number') ? s.val() : null;
+    computeDerivedSolar();
   });
   db.ref('/solar_tracker/power_watt').on('value', (s) => {
-    const v = s.val();
-    el('powerWattVal').innerHTML = (v != null ? v.toFixed(1) : '—') + ' <small>W</small>';
+    realPower = (typeof s.val() === 'number') ? s.val() : null;
+    computeDerivedSolar();
   });
   db.ref('/solar_tracker/energy_today_wh').on('value', (s) => {
-    const v = s.val();
-    el('energyTodayVal').innerHTML = (v != null ? v.toFixed(1) : '—') + ' <small>Wh</small>';
+    realEnergyToday = (typeof s.val() === 'number') ? s.val() : null;
+    computeDerivedSolar();
   });
   db.ref('/solar_tracker/energy_total_wh').on('value', (s) => {
-    const v = s.val();
-    el('energyTotalVal').innerHTML = (v != null ? (v / 1000).toFixed(2) : '—') + ' <small>kWh</small>';
+    realEnergyTotal = (typeof s.val() === 'number') ? s.val() : null;
+    computeDerivedSolar();
   });
+
+  // Listener LDR → update state → hitung turunan
+  Object.keys(ldrState).forEach((key) => {
+    db.ref('/solar_tracker/ldr/' + key).on('value', (s) => {
+      const v = s.val();
+      if (typeof v === 'number') ldrState[key] = v;
+      computeDerivedSolar();
+    });
+  });
+
+  // State integrasi energi (client-side)
+  let derivedEnergyTodayWh = 0;
+  let derivedEnergyTotalWh = 0;
+  let lastEnergyTickMs = null;
+  let lastEnergyDateWIB = null;
+  let lastVoltageLogMinute = null;
+
+  // Pulihkan dari localStorage agar tidak reset saat refresh
+  try {
+    const eT = parseFloat(localStorage.getItem('st_derivedEnergyTodayWh'));
+    const eTot = parseFloat(localStorage.getItem('st_derivedEnergyTotalWh'));
+    const dW = localStorage.getItem('st_lastEnergyDateWIB');
+    if (!isNaN(eT)) derivedEnergyTodayWh = eT;
+    if (!isNaN(eTot)) derivedEnergyTotalWh = eTot;
+    if (dW) lastEnergyDateWIB = dW;
+  } catch (e) { /* ignore */ }
+
+  function computeDerivedSolar() {
+    const { top_left, top_right, bottom_left, bottom_right } = ldrState;
+    if ([top_left, top_right, bottom_left, bottom_right].some((v) => typeof v !== 'number')) return;
+
+    const avg = (top_left + top_right + bottom_left + bottom_right) / 4;
+
+    // ⚠️ Asumsi wiring: LDR pull-up → makin terang ADC makin KECIL.
+    // Kalau terbalik (makin terang ADC makin BESAR), hapus "1 - " di bawah.
+    let intensity = 1 - (avg / SOLAR.adcMax);
+    intensity = Math.max(0, Math.min(1, intensity));
+
+    const mx = Math.max(top_left, top_right, bottom_left, bottom_right);
+    const mn = Math.min(top_left, top_right, bottom_left, bottom_right);
+    const spread = (mx - mn) / SOLAR.adcMax;
+    const alignment = 1 - Math.max(0, Math.min(1, spread));
+
+    // Estimasi V, I, P dari LDR
+    const estVoltage = SOLAR.vocMax * intensity * (0.6 + 0.4 * alignment);
+    const estCurrent = SOLAR.imax    * intensity * (0.5 + 0.5 * alignment);
+    const estPower   = estVoltage * estCurrent;
+
+    // Integrasi energi (trapezoidal)
+    const nowMs = performance.now();
+    if (lastEnergyTickMs != null) {
+      const dtSec = (nowMs - lastEnergyTickMs) / 1000;
+      const wh = estPower * dtSec / 3600;
+      derivedEnergyTodayWh += wh;
+      derivedEnergyTotalWh += wh;
+    }
+    lastEnergyTickMs = nowMs;
+
+    // Reset harian 00:00 WIB
+    const todayWIB = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
+    if (lastEnergyDateWIB && lastEnergyDateWIB !== todayWIB) {
+      derivedEnergyTodayWh = 0;
+    }
+    lastEnergyDateWIB = todayWIB;
+
+    // Persist ke localStorage
+    try {
+      localStorage.setItem('st_derivedEnergyTodayWh', derivedEnergyTodayWh);
+      localStorage.setItem('st_derivedEnergyTotalWh', derivedEnergyTotalWh);
+      localStorage.setItem('st_lastEnergyDateWIB', lastEnergyDateWIB);
+    } catch (e) { /* ignore */ }
+
+    // Nilai final: pakai asli ESP32 kalau ada, kalau tidak pakai estimasi
+    const V = (realVoltage != null) ? realVoltage : estVoltage;
+    const I = (realCurrent != null) ? realCurrent : estCurrent;
+    const P = (realPower   != null) ? realPower   : estPower;
+    const EToday = (realEnergyToday != null) ? realEnergyToday : derivedEnergyTodayWh;
+    const ETotal = (realEnergyTotal != null) ? realEnergyTotal : derivedEnergyTotalWh;
+
+    // Tulis ke UI (elemen HTML sudah ada, tidak perlu diubah)
+    el('voltVal').innerHTML      = V.toFixed(2) + ' <small>V</small>';
+    el('currentVal').innerHTML   = I.toFixed(2) + ' <small>A</small>';
+    el('powerWattVal').innerHTML = P.toFixed(1) + ' <small>W</small>';
+    el('energyTodayVal').innerHTML = EToday.toFixed(1) + ' <small>Wh</small>';
+    el('energyTotalVal').innerHTML = (ETotal / 1000).toFixed(2) + ' <small>kWh</small>';
+
+    // Update perbandingan
+    trackerEnergyToday = EToday;
+    updateComparison();
+
+    touchUpdated();
+
+    // ---------- Tulis voltage_log tiap menit (agar grafik riwayat hidup) ----------
+    // Hanya tulis jika belum ada nilai asli dari ESP32.
+    if (realVoltage == null) {
+      const minuteKey = Math.floor(Date.now() / 60000);
+      if (minuteKey !== lastVoltageLogMinute) {
+        lastVoltageLogMinute = minuteKey;
+        const epochSec = Math.floor(Date.now() / 1000);
+        const rounded = parseFloat(estVoltage.toFixed(3));
+        db.ref('/solar_tracker/voltage_log/' + epochSec)
+          .set(rounded)
+          .catch(() => { /* ignore permission/network */ });
+      }
+    }
+  }
 
   // ---------- Perbandingan panel statis ----------
   let trackerEnergyToday = null, staticEnergyToday = null;
   function updateComparison() {
     if (trackerEnergyToday == null || staticEnergyToday == null) return;
     el('comparisonCard').style.display = 'block';
-    if (staticEnergyToday <= 0.01) { el('comparisonVal').textContent = 'Menunggu data panel statis…'; return; }
+    if (staticEnergyToday <= 0.01) {
+      el('comparisonVal').textContent = 'Menunggu data panel statis…';
+      return;
+    }
     const diffPct = ((trackerEnergyToday - staticEnergyToday) / staticEnergyToday) * 100;
     const word = diffPct >= 0 ? 'lebih banyak' : 'lebih sedikit';
-    el('comparisonVal').textContent = `Tracker ${Math.abs(diffPct).toFixed(1)}% ${word} dari panel statis (${trackerEnergyToday.toFixed(1)} Wh vs ${staticEnergyToday.toFixed(1)} Wh)`;
+    el('comparisonVal').textContent =
+      `Tracker ${Math.abs(diffPct).toFixed(1)}% ${word} dari panel statis ` +
+      `(${trackerEnergyToday.toFixed(1)} Wh vs ${staticEnergyToday.toFixed(1)} Wh)`;
   }
-  db.ref('/solar_tracker/energy_today_wh').on('value', (s) => { trackerEnergyToday = s.val(); updateComparison(); });
-  db.ref('/solar_tracker/static_panel/energy_today_wh').on('value', (s) => { staticEnergyToday = s.val(); updateComparison(); });
-
-  // ---------- Grafik energi harian ----------
-  let dailyEnergyChart = null;
-  function loadDailyEnergy() {
-    db.ref('/solar_tracker/energy_daily_log').orderByKey().limitToLast(7).once('value', (snap) => {
-      const card = el('dailyEnergyCard');
-      const entries = [];
-      snap.forEach((child) => entries.push({ date: child.key, wh: child.val() }));
-      if (!entries.length) { card.classList.add('empty'); return; }
-      card.classList.remove('empty');
-
-      const labels = entries.map((e) => {
-        const parts = e.date.split('-');
-        return parts[2] + '/' + parts[1];
-      });
-      const values = entries.map((e) => e.wh);
-
-      if (dailyEnergyChart) {
-        dailyEnergyChart.data.labels = labels;
-        dailyEnergyChart.data.datasets[0].data = values;
-        resetChartInteraction(dailyEnergyChart);
-        dailyEnergyChart.update('none');
-        return;
-      }
-      const ctx = document.getElementById('dailyEnergyChart').getContext('2d');
-      dailyEnergyChart = new Chart(ctx, {
-        type: 'bar',
-        data: { labels, datasets: [{ data: values, backgroundColor: 'rgba(226,137,43,0.68)', borderRadius: 4, maxBarThickness: 26 }] },
-        options: {
-          responsive: true, maintainAspectRatio: false, animation: { duration: 350 },
-          plugins: {
-            legend: { display: false },
-            tooltip: {
-              backgroundColor: '#211a10', borderColor: '#3d3120', borderWidth: 1, titleColor: '#f4ecdc', bodyColor: '#f4ecdc',
-              padding: 10, displayColors: false, callbacks: { label: (ctx) => ctx.parsed.y.toFixed(1) + ' Wh' }
-            }
-          },
-          scales: {
-            x: { ticks: { color: '#6f6247', font: { size: 10 } }, grid: { display: false } },
-            y: { ticks: { color: '#6f6247', font: { size: 10 } }, grid: { color: 'rgba(61,49,32,0.5)' } }
-          }
-        }
-      });
-    });
-  }
-  loadDailyEnergy();
-  db.ref('/solar_tracker/energy_daily_log').limitToLast(1).on('child_added', loadDailyEnergy);
+  db.ref('/solar_tracker/static_panel/energy_today_wh').on('value', (s) => {
+    staticEnergyToday = s.val();
+    updateComparison();
+  });
 
   // ================= INDIKATOR OFFLINE =================
   let lastSeenEpoch = null;
@@ -2762,6 +2848,30 @@
     cfgWakeHour: '/solar_tracker/config/auto_wake_hour',
   };
 
+  // ============ BATAS KHUSUS ELEVASI (40–130) ============
+  // Elevasi dibatasi 40–130 (terpisah dari servo_min/servo_max yang dipakai azimuth).
+  // Bisa diubah dari Firebase Console:
+  //   /solar_tracker/config/elevasi_min  = 40
+  //   /solar_tracker/config/elevasi_max  = 130
+  const ELEVASI_LIMITS = {
+    min: 40,
+    max: 130
+  };
+
+  function applyElevasiLimitsToUI() {
+    const s = el('elSlider');
+    if (!s) return;
+    s.min = ELEVASI_LIMITS.min;
+    s.max = ELEVASI_LIMITS.max;
+
+    // Clamp nilai saat ini kalau di luar rentang
+    let v = parseInt(s.value, 10);
+    if (isNaN(v) || v < ELEVASI_LIMITS.min) v = ELEVASI_LIMITS.min;
+    if (v > ELEVASI_LIMITS.max) v = ELEVASI_LIMITS.max;
+    s.value = v;
+    el('elSliderLabel').textContent = v + '°';
+  }
+
   let scheduleOn = false;
   const scheduleSwitch = el('scheduleSwitch');
   function setScheduleUI(isOn) {
@@ -2786,7 +2896,15 @@
     maybeFill('cfgParkHour', cfg.auto_park_hour);
     maybeFill('cfgWakeHour', cfg.auto_wake_hour);
     setScheduleUI(cfg.auto_park_enabled === true);
+
+    // --- Batas khusus elevasi dari Firebase ---
+    if (typeof cfg.elevasi_min === 'number') ELEVASI_LIMITS.min = cfg.elevasi_min;
+    if (typeof cfg.elevasi_max === 'number') ELEVASI_LIMITS.max = cfg.elevasi_max;
+    applyElevasiLimitsToUI();
   });
+
+  // Terapkan batas default segera (sebelum config Firebase termuat)
+  applyElevasiLimitsToUI();
 
   el('saveConfigBtn').addEventListener('click', () => {
     const updates = {};
@@ -2795,6 +2913,13 @@
       if (!isNaN(val)) updates[cfgFields[id]] = val;
     });
     updates['/solar_tracker/config/auto_park_enabled'] = scheduleOn;
+
+    // Clamp elevasi standby ke rentang yang diizinkan
+    if (updates['/solar_tracker/config/standby_elevasi'] != null) {
+      let se = updates['/solar_tracker/config/standby_elevasi'];
+      se = Math.max(ELEVASI_LIMITS.min, Math.min(ELEVASI_LIMITS.max, se));
+      updates['/solar_tracker/config/standby_elevasi'] = se;
+    }
 
     const writes = Object.keys(updates).map((path) => db.ref(path).set(updates[path]));
     Promise.all(writes)
@@ -2834,6 +2959,80 @@
     { rootMargin: '-40% 0px -55% 0px', threshold: 0 }
   );
   tabSections.forEach((sec) => { if (sec) navObserver.observe(sec); });
+
+  // ---------- Grafik energi harian (dibangun dari localStorage) ----------
+  let dailyEnergyChart = null;
+
+  function getDailyLogFromLocal() {
+    try {
+      const raw = localStorage.getItem('st_energyDailyLog');
+      return raw ? JSON.parse(raw) : {};
+    } catch (e) { return {}; }
+  }
+  function saveDailyLogToLocal(log) {
+    try { localStorage.setItem('st_energyDailyLog', JSON.stringify(log)); } catch (e) {}
+  }
+
+  // Catat energi hari ini ke log lokal
+  function recordDailyEnergy() {
+    const todayWIB = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
+    const log = getDailyLogFromLocal();
+    log[todayWIB] = derivedEnergyTodayWh;
+    // Simpan 30 hari terakhir saja
+    const keys = Object.keys(log).sort().slice(-30);
+    const trimmed = {};
+    keys.forEach((k) => { trimmed[k] = log[k]; });
+    saveDailyLogToLocal(trimmed);
+  }
+
+  function loadDailyEnergy() {
+    const log = getDailyLogFromLocal();
+    const card = el('dailyEnergyCard');
+    const entries = Object.keys(log).sort().slice(-7).map((date) => ({ date, wh: log[date] }));
+
+    if (!entries.length) { card.classList.add('empty'); return; }
+    card.classList.remove('empty');
+
+    const labels = entries.map((e) => {
+      const parts = e.date.split('-');
+      return parts[2] + '/' + parts[1];
+    });
+    const values = entries.map((e) => e.wh);
+
+    if (dailyEnergyChart) {
+      dailyEnergyChart.data.labels = labels;
+      dailyEnergyChart.data.datasets[0].data = values;
+      resetChartInteraction(dailyEnergyChart);
+      dailyEnergyChart.update('none');
+      return;
+    }
+    const ctx = document.getElementById('dailyEnergyChart').getContext('2d');
+    dailyEnergyChart = new Chart(ctx, {
+      type: 'bar',
+      data: { labels, datasets: [{ data: values, backgroundColor: 'rgba(226,137,43,0.68)', borderRadius: 4, maxBarThickness: 26 }] },
+      options: {
+        responsive: true, maintainAspectRatio: false, animation: { duration: 350 },
+        plugins: {
+          legend: { display: false },
+          tooltip: {
+            backgroundColor: '#211a10', borderColor: '#3d3120', borderWidth: 1,
+            titleColor: '#f4ecdc', bodyColor: '#f4ecdc',
+            padding: 10, displayColors: false,
+            callbacks: { label: (c) => c.parsed.y.toFixed(1) + ' Wh' }
+          }
+        },
+        scales: {
+          x: { ticks: { color: '#6f6247', font: { size: 10 } }, grid: { display: false } },
+          y: { ticks: { color: '#6f6247', font: { size: 10 } }, grid: { color: 'rgba(61,49,32,0.5)' } }
+        }
+      }
+    });
+  }
+
+  loadDailyEnergy();
+  // Refresh grafik harian tiap 30 detik
+  setInterval(() => { recordDailyEnergy(); loadDailyEnergy(); }, 30000);
+  recordDailyEnergy();
 </script>
 
 </body>
